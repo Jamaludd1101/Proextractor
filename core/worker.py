@@ -1,159 +1,191 @@
 import os
-import shutil
-import zipfile
+from collections import deque
 
-import rarfile
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QMutex, QMutexLocker, QThread, pyqtSignal
 from send2trash import send2trash
 
-from .extractor import ArchiveExtractor
-
-
-class TestWorker(QThread):
-    log = pyqtSignal(str)
-    done = pyqtSignal()
-
-    def __init__(self, files, password=""):
-        super().__init__()
-        self.files = list(files)
-        self.password = password
-
-    def run(self):
-        for f in self.files:
-            self.log.emit(f"Menguji: {os.path.basename(f)}...")
-            handler = ArchiveExtractor.get_extractor(f)
-            if handler:
-                handler.set_password(self.password)
-                try:
-                    handler.test_archive()
-                except Exception as e:
-                    self.log.emit(f"Gagal/Rusak ({os.path.basename(f)}): {e}")
-                    return
-        self.log.emit("Uji selesai. Arsip valid.")
-        self.done.emit()
+from core.extractor import ArchiveExtractor
 
 
 class WorkerThread(QThread):
+    """Worker latar belakang dengan antrean dinamis thread-safe untuk ekstraksi batch & file besar."""
+
     progress = pyqtSignal(int)
     log = pyqtSignal(str)
-    done = pyqtSignal(bool, str)  # Menggunakan nama 'done' (bukan finished)
+    done = pyqtSignal(bool, str)
     ask_conflict = pyqtSignal(str, list)
 
-    def __init__(self, files, dest, options):
-        super().__init__()
-        self.files = list(files)  # Proteksi mutasi list UI
-        self.dest = dest
-        self.options = options
-        self.is_cancelled = False
+    def __init__(self, files, dest_folder, options, parent=None):
+        super().__init__(parent)
+        self.dest_folder = dest_folder
+        self.options = options or {}
+
+        self._queue = deque(files)
+        self._queue_mutex = QMutex()
+        self._total_items = len(files)
+        self._processed_items = 0
+
+        self._is_cancelled = False
+        self._remembered_conflict_policy = None
+
+    def enqueue_files(self, new_files):
+        """Menambahkan arsip baru secara thread-safe dari IPC saat ekstraksi sedang berjalan."""
+        if not new_files:
+            return
+        with QMutexLocker(self._queue_mutex):
+            self._queue.extend(new_files)
+            self._total_items += len(new_files)
+
+    def _pop_next_file(self):
+        with QMutexLocker(self._queue_mutex):
+            if not self._queue:
+                return None, self._processed_items, self._total_items
+            item = self._queue.popleft()
+            return item, self._processed_items, self._total_items
 
     def cancel(self):
-        self.is_cancelled = True
+        self._is_cancelled = True
+        with QMutexLocker(self._queue_mutex):
+            self._queue.clear()
 
-    def resolve_conflict(self, path):
-        policy = self.options.get("conflict_policy", "Timpa")
-        if policy == "Tanya":
-            response = []
-            self.ask_conflict.emit(path, response)
-            return response[0] if response else "Timpa"
-        return policy
+    def _resolve_target_dir(self, file_path):
+        """Menentukan folder tujuan per arsip (memperhatikan opsi subfolder & tabrakan nama)."""
+        base_dest = self.dest_folder or os.path.dirname(os.path.abspath(file_path))
+        if not self.options.get("create_folder", False):
+            return base_dest
+
+        stem = os.path.splitext(os.path.basename(file_path))[0]
+        if stem.lower().endswith(".tar"):
+            stem = os.path.splitext(stem)[0]
+        return os.path.join(base_dest, stem)
+
+    def _prompt_conflict_from_gui(self, target_path):
+        if self._remembered_conflict_policy:
+            return self._remembered_conflict_policy
+
+        response_box = []
+        self.ask_conflict.emit(target_path, response_box)
+        if not response_box:
+            return "Lewati"
+        return response_box[0]
+
+    def _cleanup_archive(self, file_path):
+        if not self.options.get("delete_original", False):
+            return
+        method = self.options.get("delete_method", "Ke Recycle Bin")
+        try:
+            norm_path = os.path.normpath(file_path)
+            if method == "Permanen":
+                os.remove(norm_path)
+            else:
+                send2trash(norm_path)
+        except OSError as exc:
+            self.log.emit(
+                f"Peringatan: gagal menghapus {os.path.basename(file_path)} ({exc})"
+            )
 
     def run(self):
-        total_files = len(self.files)
+        self._is_cancelled = False
         success_count = 0
-        error_msg = ""
+        failed_errors = []
 
-        for i, file_path in enumerate(self.files):
-            if self.is_cancelled:
+        password = self.options.get("password", "")
+        conflict_policy = self.options.get("conflict_policy", "Timpa")
+
+        while not self._is_cancelled:
+            file_path, index, total = self._pop_next_file()
+            if file_path is None:
                 break
 
-            self.log.emit(f"Mengekstrak: {os.path.basename(file_path)}...")
-            handler = ArchiveExtractor.get_extractor(file_path)
+            file_name = os.path.basename(file_path)
+            total = max(total, 1)
+            self.log.emit(f"[{index + 1}/{total}] Mengekstrak {file_name}...")
 
-            if not handler:
-                self.log.emit(f"Format tidak didukung: {file_path}")
+            handler = ArchiveExtractor.get_extractor(file_path)
+            if handler is None:
+                failed_errors.append(f"{file_name}: format tidak didukung")
+                with QMutexLocker(self._queue_mutex):
+                    self._processed_items += 1
                 continue
 
-            handler.set_password(self.options.get("password", ""))
+            handler.set_password(password)
+            handler.set_conflict_policy(conflict_policy)
+            target_dir = self._resolve_target_dir(file_path)
 
-            target_dir = self.dest
-            created_dir = None
+            def on_file_progress(pct, idx=index):
+                with QMutexLocker(self._queue_mutex):
+                    cur_total = max(self._total_items, 1)
+                overall = int(((idx * 100) + pct) / cur_total)
+                self.progress.emit(min(overall, 99))
 
-            # PERBAIKAN: Hanya buat folder jika secara eksplisit disuruh (create_folder = True).
-            # Hapus override paksa (len(self.files) > 1).
-            if self.options.get("create_folder"):
-                folder_name = os.path.splitext(os.path.basename(file_path))[0]
-                target_dir = os.path.join(self.dest, folder_name)
-                if not os.path.exists(target_dir):
-                    os.makedirs(target_dir)
-                    created_dir = target_dir
-
-            def update_progress(pct):
-                base_pct = int((i / total_files) * 100)
-                file_pct = int((pct / 100) * (100 / total_files))
-                self.progress.emit(base_pct + file_pct)
+            conflict_cb = (
+                self._prompt_conflict_from_gui if conflict_policy == "Tanya" else None
+            )
 
             try:
                 handler.extract_all(
                     target_dir,
-                    progress_cb=update_progress,
-                    is_cancelled=lambda: self.is_cancelled,
-                    conflict_cb=self.resolve_conflict,
+                    progress_cb=on_file_progress,
+                    is_cancelled=lambda: self._is_cancelled,
+                    conflict_cb=conflict_cb,
                 )
+                if self._is_cancelled:
+                    break
+
+                self._cleanup_archive(file_path)
                 success_count += 1
             except InterruptedError:
-                # Rollback spesifik: HANYA subfolder dari file yang dibatalkan
-                if created_dir and os.path.exists(created_dir):
-                    shutil.rmtree(created_dir, ignore_errors=True)
                 break
-            except Exception as e:
-                # Rollback amankan root target
-                if created_dir and os.path.exists(created_dir):
-                    shutil.rmtree(created_dir, ignore_errors=True)
+            except Exception as exc:
+                failed_errors.append(f"{file_name}: {exc}")
 
-                err_str = str(e).lower()
-                if (
-                    isinstance(e, rarfile.PasswordRequired)
-                    or "password" in err_str
-                    or "bad password" in err_str
-                ):
-                    error_msg = (
-                        f"Gagal: Arsip dikunci sandi ({os.path.basename(file_path)})"
-                    )
-                elif isinstance(e, zipfile.BadZipFile):
-                    error_msg = f"Gagal: File ZIP rusak ({os.path.basename(file_path)})"
-                elif isinstance(e, rarfile.RarCannotExec):
-                    error_msg = "Gagal: UnRAR.exe tidak ditemukan!"
-                elif isinstance(e, OSError) and getattr(e, "errno", 0) == 28:
-                    error_msg = "Gagal: Penyimpanan penuh!"
-                else:
-                    error_msg = f"Gagal/Rusak: {e!s}"
+            with QMutexLocker(self._queue_mutex):
+                self._processed_items += 1
 
-                self.log.emit(error_msg)
-                self.is_cancelled = True
-                break
+        if self._is_cancelled:
+            self.done.emit(False, "Ekstraksi dibatalkan oleh pengguna.")
+            return
 
-            self.progress.emit(int(((i + 1) / total_files) * 100))
-
-        if self.is_cancelled:
-            self.done.emit(
-                False, error_msg if error_msg else "Dibatalkan oleh pengguna."
-            )
+        self.progress.emit(100)
+        if not failed_errors:
+            self.done.emit(True, f"Berhasil mengekstrak {success_count} arsip.")
         else:
-            if success_count == total_files and self.options.get("delete_original"):
-                del_method = self.options.get("delete_method", "Ke Recycle Bin")
-                self.log.emit("Menghapus arsip asli...")
-                for f in self.files:
-                    try:
-                        if del_method == "Permanen":
-                            os.remove(f)
-                        else:
-                            # Pencegahan penghapusan permanen tidak sengaja
-                            send2trash(f)
-                    except Exception:
-                        self.log.emit(f"Gagal menghapus {os.path.basename(f)}")
+            detail = "\n".join(failed_errors[:5])
+            self.done.emit(
+                False,
+                f"Selesai ({success_count} berhasil, {len(failed_errors)} gagal):\n{detail}",
+            )
 
-            self.progress.emit(100)
-            if success_count > 0:
-                self.done.emit(True, f"{success_count} berkas berhasil diekstrak!")
-            else:
-                self.done.emit(False, "Tidak ada file valid yang diekstrak.")
+
+class TestWorker(QThread):
+    """Worker latar belakang untuk menguji integritas arsip tanpa membekukan UI."""
+
+    log = pyqtSignal(str)
+    done = pyqtSignal()
+
+    def __init__(self, files, password="", parent=None):
+        super().__init__(parent)
+        self.files = list(files)
+        self.password = password
+
+    def run(self):
+        ok_count = 0
+        err_count = 0
+
+        for idx, file_path in enumerate(self.files, start=1):
+            name = os.path.basename(file_path)
+            self.log.emit(f"Menguji [{idx}/{len(self.files)}]: {name}...")
+            handler = ArchiveExtractor.get_extractor(file_path)
+            if handler is None:
+                err_count += 1
+                continue
+            handler.set_password(self.password)
+            try:
+                handler.test_archive()
+                ok_count += 1
+            except Exception as exc:
+                err_count += 1
+                self.log.emit(f"Rusak/Sandi Salah ({name}): {exc}")
+
+        self.log.emit(f"Uji selesai: {ok_count} valid, {err_count} bermasalah.")
+        self.done.emit()

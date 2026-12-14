@@ -93,7 +93,6 @@ class MainWindow(QMainWindow):
         dest_layout.addWidget(self.btn_fav)
         self.main_layout.addLayout(dest_layout)
 
-        # Seksi Ekstra Form
         form_layout = QHBoxLayout()
         self.txt_password = QLineEdit()
         self.txt_password.setPlaceholderText("Kata sandi (kosongkan bila tidak ada)")
@@ -173,24 +172,33 @@ class MainWindow(QMainWindow):
         self.dest_combo.addItems([p for p in all_favs if p])
 
     def add_files(self, files):
-        for f in files:
-            f_norm = os.path.normpath(f)
-            if f_norm not in self.files_to_extract and ArchiveExtractor.is_supported(
-                f_norm
-            ):
-                try:
-                    size_bytes = os.path.getsize(f_norm)
-                    self.files_to_extract.append(f_norm)
-                    row = self.table.rowCount()
-                    self.table.insertRow(row)
-                    item_name = QTableWidgetItem(os.path.basename(f_norm))
-                    item_name.setData(Qt.ItemDataRole.UserRole, f_norm)
-                    self.table.setItem(row, 0, item_name)
-                    self.table.setItem(
-                        row, 1, QTableWidgetItem(format_size(size_bytes))
-                    )
-                except Exception:
-                    pass
+        if not files:
+            return
+        existing_keys = {os.path.normcase(p) for p in self.files_to_extract}
+        # Nonaktifkan repaint tabel sementara agar penambahan ratusan arsip tetap instan
+        self.table.setUpdatesEnabled(False)
+        try:
+            for f in files:
+                f_norm = os.path.normpath(f)
+                f_key = os.path.normcase(f_norm)
+                if f_key not in existing_keys and ArchiveExtractor.is_supported(f_norm):
+                    try:
+                        size_bytes = os.path.getsize(f_norm)
+                        self.files_to_extract.append(f_norm)
+                        existing_keys.add(f_key)
+                        row = self.table.rowCount()
+                        self.table.insertRow(row)
+                        item_name = QTableWidgetItem(os.path.basename(f_norm))
+                        item_name.setData(Qt.ItemDataRole.UserRole, f_norm)
+                        item_name.setToolTip(f_norm)
+                        self.table.setItem(row, 0, item_name)
+                        self.table.setItem(
+                            row, 1, QTableWidgetItem(format_size(size_bytes))
+                        )
+                    except Exception:
+                        pass
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def browse_files_manual(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -203,12 +211,18 @@ class MainWindow(QMainWindow):
             self.add_files(files)
 
     def remove_selected_files(self):
-        for item in self.table.selectedItems():
-            if item.column() == 0:
+        # BUG FIX: Iterasi baris dari indeks terbesar ke terkecil agar pergeseran indeks tidak merusak loop
+        selected_rows = sorted(
+            {index.row() for index in self.table.selectionModel().selectedRows()},
+            reverse=True,
+        )
+        for row in selected_rows:
+            item = self.table.item(row, 0)
+            if item:
                 fp = item.data(Qt.ItemDataRole.UserRole)
                 if fp in self.files_to_extract:
                     self.files_to_extract.remove(fp)
-                self.table.removeRow(item.row())
+            self.table.removeRow(row)
 
     def toggle_delete_method(self):
         self.delete_method_combo.setEnabled(self.cb_delete.isChecked())
@@ -222,15 +236,40 @@ class MainWindow(QMainWindow):
             self.dest_combo.setCurrentText(folder)
 
     def check_favorite_status(self, text):
-        self.btn_fav.setText("⭐" if self.config_manager.is_favorite(text) else "☆")
+        norm = os.path.normpath(text.strip()) if text and text.strip() else ""
+        self.btn_fav.setText(
+            "⭐" if norm and self.config_manager.is_favorite(norm) else "☆"
+        )
 
     def toggle_favorite(self):
-        curr = self.dest_combo.currentText()
-        if curr:
-            self.config_manager.toggle_favorite(curr)
-            self.check_favorite_status(curr)
-            self.sync_favorites_list()
-            self.dest_combo.setCurrentText(curr)
+        raw = self.dest_combo.currentText()
+        if not raw or not raw.strip():
+            return
+        curr = os.path.normpath(raw.strip())
+        if not self.config_manager.is_favorite(curr) and not os.path.isdir(curr):
+            QMessageBox.warning(
+                self, "Folder Tidak Valid", f"Folder tidak ditemukan:\n{curr}"
+            )
+            return
+
+        added = self.config_manager.toggle_favorite(curr)
+        self.check_favorite_status(curr)
+        self.sync_favorites_list()
+        self.dest_combo.setCurrentText(curr)
+
+        # Sinkronkan otomatis ke menu klik kanan Windows Explorer (Ekstrak ke Favorit)
+        try:
+            from setup_registry import sync_favorites_registry
+
+            sync_favorites_registry(self.config_manager.data["favorites"])
+            status_txt = (
+                f"Ditambahkan ke Favorit & Menu Klik Kanan: {curr}"
+                if added
+                else f"Dihapus dari Favorit & Menu Klik Kanan: {curr}"
+            )
+            self.lbl_status.setText(status_txt)
+        except Exception:
+            pass
 
     def test_archives(self):
         if not self.files_to_extract:
@@ -266,7 +305,6 @@ class MainWindow(QMainWindow):
         self.worker.log.connect(self.lbl_status.setText)
         self.worker.done.connect(self.on_extraction_finished)
 
-        # BlockingQueuedConnection agar thread Worker ter-pause saat GUI QMessageBox terbuka
         self.worker.ask_conflict.connect(
             self.handle_gui_conflict, Qt.ConnectionType.BlockingQueuedConnection
         )
@@ -286,8 +324,6 @@ class MainWindow(QMainWindow):
         )
         if ans == QMessageBox.StandardButton.Yes:
             response_box.append("Timpa")
-        elif ans == QMessageBox.StandardButton.No:
-            response_box.append("Lewati")
         else:
             response_box.append("Lewati")
 
@@ -312,3 +348,18 @@ class MainWindow(QMainWindow):
         self.btn_remove_file.setEnabled(enabled)
         self.btn_cancel.setEnabled(not enabled)
         self.drop_zone.setAcceptDrops(enabled)
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            reply = QMessageBox.question(
+                self,
+                "Ekstraksi Sedang Berjalan",
+                "Proses ekstraksi masih berlangsung. Batalkan dan keluar?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self.worker.cancel()
+            self.worker.wait(3000)
+        event.accept()

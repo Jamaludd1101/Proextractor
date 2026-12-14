@@ -1,159 +1,238 @@
-import getpass
+from __future__ import annotations
+
+import ctypes
 import json
 import os
 import sys
-import time
-
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal
-from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from PyQt6.QtWidgets import QApplication
 
 from gui.main_window import MainWindow
 from gui.mini_window import MiniWindow
+from PyQt6.QtCore import QByteArray, QObject, QTimer, pyqtSignal
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtWidgets import QApplication
+from setup_registry import sync_favorites_registry
+
+MUTEX_NAME = "ProExtractorSingleInstanceMutex"
+IPC_SERVER_NAME = "ProExtractorIPCServer"
+
+SIMPLE_FLAGS = {
+    "--open",
+    "--extract-here",
+    "--extract-to-folder",
+    "--extract-here-trash",
+    "--extract-here-del",
+    "--sync-favorites",
+}
+
+FAV_FLAGS = {
+    "--extract-to-fav",
+    "--extract-to-fav-trash",
+    "--extract-to-fav-del",
+}
 
 
-class SingleApplication(QApplication):
-    request_received = pyqtSignal(str, list)
+class SingleInstanceIPC(QObject):
+    """Mengelola Single-Instance Windows Mutex dan komunikasi QLocalServer/QLocalSocket."""
 
-    def __init__(self, argv, key):
-        super().__init__(argv)
-        # Unique IPC per Windows user
-        self._key = f"{key}_{getpass.getuser()}"
-        self.server = QLocalServer(self)
-        self.is_primary = self.server.listen(self._key)
+    request_received = pyqtSignal(
+        str, str, list
+    )  # (action_flag, target_dir, file_paths)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._mutex_handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        # ERROR_ALREADY_EXISTS = 183
+        self.is_primary = ctypes.get_last_error() != 183
+        self.server = None
 
         if self.is_primary:
-            self.server.newConnection.connect(self._on_connection)
+            QLocalServer.removeServer(IPC_SERVER_NAME)
+            self.server = QLocalServer(self)
+            self.server.newConnection.connect(self._on_new_connection)
+            self.server.listen(IPC_SERVER_NAME)
 
-    def send_to_primary(self, command, files):
-        sock = QLocalSocket()
-        sock.connectToServer(self._key)
-        if not sock.waitForConnected(1000):
+    def send_to_primary(
+        self, action_flag: str, target_dir: str, file_paths: list[str]
+    ) -> bool:
+        """Mengirim argumen CLI dari instance sekunder ke instance utama lalu segera keluar."""
+        socket = QLocalSocket(self)
+        socket.connectToServer(IPC_SERVER_NAME)
+        if not socket.waitForConnected(1500):
             return False
 
-        payload = json.dumps({"cmd": command, "files": files}).encode("utf-8") + b"\n"
-        sock.write(payload)
-        sock.flush()
-        sock.waitForBytesWritten(1000)
-        sock.disconnectFromServer()
-        if sock.state() != QLocalSocket.LocalSocketState.UnconnectedState:
-            sock.waitForDisconnected(1000)
+        payload = json.dumps(
+            {"action": action_flag, "target_dir": target_dir, "paths": file_paths}
+        ).encode("utf-8")
+        socket.write(QByteArray(payload))
+        socket.flush()
+        socket.waitForBytesWritten(1500)
+        socket.disconnectFromServer()
         return True
 
-    def _on_connection(self):
+    def _on_new_connection(self) -> None:
+        if not self.server:
+            return
         while self.server.hasPendingConnections():
-            sock = self.server.nextPendingConnection()
-            sock.readyRead.connect(lambda s=sock: self._read(s))
-            sock.disconnected.connect(sock.deleteLater)
+            client = self.server.nextPendingConnection()
+            if not client:
+                continue
+            client.readyRead.connect(lambda c=client: self._read_client_payload(c))
+            client.disconnected.connect(client.deleteLater)
 
-    def _read(self, sock):
-        while sock.canReadLine():
-            try:
-                line = sock.readLine().data().decode("utf-8").strip()
-                if line:
-                    msg = json.loads(line)
-                    self.request_received.emit(msg["cmd"], msg["files"])
-            except (ValueError, KeyError, json.JSONDecodeError):
-                pass
+    def _read_client_payload(self, client: QLocalSocket) -> None:
+        raw = bytes(client.readAll()).decode("utf-8", errors="ignore")
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+            action_flag = data.get("action", "--open")
+            target_dir = data.get("target_dir", "")
+            paths = data.get("paths", [])
+            if paths:
+                self.request_received.emit(action_flag, target_dir, paths)
+        except json.JSONDecodeError:
+            pass
 
 
 class Dispatcher(QObject):
-    def __init__(self):
-        super().__init__()
-        self.pending = {}
-        self.windows = []
-        self.timer = QTimer(self)
-        self.timer.setSingleShot(True)
-        self.timer.setInterval(
-            600
-        )  # Kumpulkan argumen dari multi-select sebelum render UI
-        self.timer.timeout.connect(self.flush)
+    """Menggabungkan multi-seleksi file dari Windows Explorer ke satu batch jendela/antrean."""
 
-    def add(self, command, files):
-        bucket = self.pending.setdefault(command, {})
-        for f in files:
-            p = os.path.normpath(f)
-            bucket.setdefault(os.path.normcase(p), p)
-        self.timer.start()
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.main_window: MainWindow | None = None
+        self.active_mini_windows: dict[tuple[str, str], MiniWindow] = {}
+        self._pending_batches: dict[tuple[str, str], list[str]] = {}
 
-    def flush(self):
-        for command, files in self.pending.items():
-            paths = list(files.values())
-            dest_folder = os.path.dirname(paths[0]) if paths else ""
-            win = self._make_window(command, paths, dest_folder)
-            if win:
-                win.show()
-                self.windows.append(win)
-        self.pending.clear()
+        # Debounce 150 ms untuk menyatukan pemanggilan paralel Explorer saat menyeleksi banyak file
+        self._batch_timer = QTimer(self)
+        self._batch_timer.setSingleShot(True)
+        self._batch_timer.setInterval(150)
+        self._batch_timer.timeout.connect(self._flush_batches)
 
-    def _make_window(self, cmd, paths, target_dir):
-        if cmd == "--extract-to-folder":
-            return MiniWindow(paths, target_dir, mode="dialog")
-        elif cmd == "--extract-here":
-            return MiniWindow(paths, target_dir, mode="instant")
-        elif cmd == "--extract-here-trash":
-            return MiniWindow(
-                paths,
-                target_dir,
-                mode="instant",
-                delete_original=True,
-                delete_method="Ke Recycle Bin",
+    def open_main_window(self, files: list[str] | None = None) -> None:
+        if self.main_window is None:
+            self.main_window = MainWindow()
+        if files:
+            self.main_window.add_files(files)
+        self.main_window.show()
+        self.main_window.raise_()
+        self.main_window.activateWindow()
+
+    def on_request_received(
+        self, action_flag: str, target_dir: str, file_paths: list[str]
+    ) -> None:
+        if not file_paths:
+            self.open_main_window()
+            return
+
+        key = (action_flag, target_dir)
+        self._pending_batches.setdefault(key, []).extend(file_paths)
+        self._batch_timer.start()
+
+    def _flush_batches(self) -> None:
+        if not self._pending_batches:
+            return
+
+        batches = self._pending_batches.copy()
+        self._pending_batches.clear()
+
+        for (action_flag, custom_dir), paths in batches.items():
+            # Hilangkan duplikat dengan mempertahankan urutan
+            unique_paths = list(dict.fromkeys(os.path.normpath(p) for p in paths))
+
+            if action_flag == "--open":
+                self.open_main_window(unique_paths)
+                continue
+
+            dest_folder = custom_dir or os.path.dirname(unique_paths[0])
+            mode = "dialog" if action_flag == "--extract-to-folder" else "instant"
+            delete_original = action_flag in (
+                "--extract-here-trash",
+                "--extract-here-del",
+                "--extract-to-fav-trash",
+                "--extract-to-fav-del",
             )
-        elif cmd == "--extract-here-del":
-            return MiniWindow(
-                paths,
-                target_dir,
-                mode="instant",
-                delete_original=True,
-                delete_method="Permanen",
+            delete_method = (
+                "Permanen"
+                if action_flag in ("--extract-here-del", "--extract-to-fav-del")
+                else "Ke Recycle Bin"
             )
-        else:
-            w = MainWindow()
-            if paths:
-                w.add_files(paths)
-            return w
+
+            win_key = (action_flag, dest_folder)
+            existing_win = self.active_mini_windows.get(win_key)
+            if existing_win is not None and existing_win.isVisible():
+                existing_win.add_files(unique_paths)
+                existing_win.raise_()
+                continue
+
+            mini = MiniWindow(
+                file_paths=unique_paths,
+                dest_folder=dest_folder,
+                mode=mode,
+                delete_original=delete_original,
+                delete_method=delete_method,
+            )
+            mini.destroyed.connect(
+                lambda _=None, k=win_key: self.active_mini_windows.pop(k, None)
+            )
+            self.active_mini_windows[win_key] = mini
+            mini.show()
+
+
+def parse_cli_args(argv: list[str]) -> tuple[str, str, list[str]]:
+    """Mem-parsing flag aksi, folder favorit (jika ada), dan daftar path arsip."""
+    args = argv[1:]
+    if not args:
+        return "--open", "", []
+
+    action_flag = "--open"
+    target_dir = ""
+    paths: list[str] = []
+
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in SIMPLE_FLAGS:
+            action_flag = arg
+        elif arg in FAV_FLAGS:
+            action_flag = arg
+            if idx + 1 < len(args):
+                target_dir = os.path.normpath(args[idx + 1])
+                idx += 1
+        elif not arg.startswith("--"):
+            paths.append(os.path.abspath(arg))
+        idx += 1
+
+    return action_flag, target_dir, paths
+
+
+def main() -> int:
+    action_flag, target_dir, file_paths = parse_cli_args(sys.argv)
+
+    # Dipanggil saat instalasi Inno Setup (--sync-favorites) tanpa membuka jendela GUI
+    if action_flag == "--sync-favorites":
+        sync_favorites_registry()
+        return 0
+
+    app = QApplication(sys.argv)
+    ipc = SingleInstanceIPC()
+
+    # Instance sekunder langsung menyerahkan batch file ke instance utama lalu berhenti
+    if not ipc.is_primary:
+        ipc.send_to_primary(action_flag, target_dir, file_paths)
+        return 0
+
+    dispatcher = Dispatcher()
+    ipc.request_received.connect(dispatcher.on_request_received)
+
+    if file_paths:
+        dispatcher.on_request_received(action_flag, target_dir, file_paths)
+    else:
+        dispatcher.open_main_window()
+
+    return app.exec()
 
 
 if __name__ == "__main__":
-    # --- TAMBAHKAN KODE INI DI BAGIAN ATAS BLOK MAIN ---
-    if "--install-context" in sys.argv:
-        from setup_registry import install_registry
-
-        install_registry(sys.executable)
-        sys.exit(0)
-
-    if "--uninstall-context" in sys.argv:
-        from setup_registry import uninstall_registry
-
-        uninstall_registry()
-        sys.exit(0)
-    # ----------------------------------------------------
-
-    args = sys.argv[1:]
-    command = "--open"
-    file_paths = []
-
-    if args:
-        if args[0].startswith("--"):
-            command = args[0]
-            file_paths = args[1:]
-        else:
-            file_paths = args
-
-    app = SingleApplication(sys.argv, "ProExtractor_App_Key_V4")
-    app.setStyle("Fusion")
-
-    if not app.is_primary:
-        # Kirim data ke instansiasi pertama, lalu matikan duplikat agar tidak ada menu ganda/freeze
-        for _ in range(20):
-            if app.send_to_primary(command, file_paths):
-                sys.exit(0)
-            time.sleep(0.1)
-        sys.exit(0)
-
-    dispatcher = Dispatcher()
-    app.request_received.connect(dispatcher.add)
-    if file_paths or command == "--open":
-        dispatcher.add(command, file_paths)
-
-    sys.exit(app.exec())
+    sys.exit(main())

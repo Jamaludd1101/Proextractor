@@ -53,14 +53,26 @@ class ConfigManager:
         self.save()
 
     def toggle_favorite(self, path):
-        if path in self.data["favorites"]:
-            self.data["favorites"].remove(path)
+        norm = os.path.normpath(path)
+        target_key = os.path.normcase(norm)
+        existing = [
+            p for p in self.data["favorites"] if os.path.normcase(os.path.normpath(p)) == target_key
+        ]
+        if existing:
+            for item in existing:
+                self.data["favorites"].remove(item)
             res = False
         else:
-            self.data["favorites"].append(path)
+            self.data["favorites"].append(norm)
             res = True
         self.save()
         return res
 
     def is_favorite(self, path):
-        return path in self.data["favorites"]
+        if not path:
+            return False
+        target_key = os.path.normcase(os.path.normpath(path))
+        return any(
+            os.path.normcase(os.path.normpath(p)) == target_key
+            for p in self.data["favorites"]
+        )

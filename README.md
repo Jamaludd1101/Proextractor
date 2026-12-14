@@ -28,6 +28,31 @@ Software ekstrak file sederhana tapi powerfull
 Clone repository ini dan pasang library yang dibutuhkan:
 
 ```bash
-git clone https://github.com/Jamaludd1101/Proextractor.git
+git clone https://github.com
 cd ProExtractor
 pip install -r requirements.txt
+```
+
+### 3. Menjalankan Aplikasi (Mode Pengembangan)
+Jalankan perintah berikut dari direktori utama proyek:
+
+```bash
+python main.py
+```
+
+---
+
+## 📦 Build ke `.exe` & Installer
+
+### 1. Build Aplikasi dengan PyInstaller
+Pastikan **PyInstaller** sudah terpasang (`pip install pyinstaller`), lalu jalankan perintah berikut untuk mengompilasi aplikasi beserta folder dependensi `bin` (`7z.exe`, `7z.dll`, `UnRAR.exe`):
+
+```bash
+pyinstaller --noconfirm --onedir --windowed --name "ProExtractor" --add-data "bin;bin" main.py
+```
+Hasil kompilasi akan tersimpan di dalam folder `dist\ProExtractor\`.
+
+### 2. Membuat Installer dengan Inno Setup
+1. Buka file konfigurasi script Inno Setup (`.iss`) menggunakan **Inno Setup Compiler**.
+2. Pastikan direktori sumber pada bagian `[Files]` sudah mengarah ke folder `dist\ProExtractor\`.
+3. Tekan **Ctrl + F9** (atau klik **Build > Compile**) untuk menghasilkan file `ProExtractor_Setup.exe` di dalam folder `Output\`.

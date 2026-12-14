@@ -1,6 +1,6 @@
 import os
 
-from PyQt6.QtCore import QStandardPaths, Qt
+from PyQt6.QtCore import QStandardPaths, Qt, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 )
 
 from config.manager import ConfigManager
+from core.extractor import ArchiveExtractor
 from core.worker import WorkerThread
 
 
@@ -32,7 +33,8 @@ class MiniWindow(QWidget):
     ):
         super().__init__()
         self.config = ConfigManager()
-        self.file_paths = file_paths if isinstance(file_paths, list) else [file_paths]
+        raw_paths = file_paths if isinstance(file_paths, list) else [file_paths]
+        self.file_paths = [os.path.normpath(p) for p in raw_paths if p]
         self.dest_folder = dest_folder
         self.mode = mode
         self.worker = None
@@ -40,19 +42,23 @@ class MiniWindow(QWidget):
         self.setWindowTitle("Pro Extractor - Ekstraksi Cepat")
         self.setFixedSize(560, 520 if self.mode == "dialog" else 220)
         self.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.main_layout = QVBoxLayout(self)
 
+        self.delete_original = delete_original
+        self.delete_method = delete_method or "Ke Recycle Bin"
+
         if self.mode == "dialog":
-            self.init_dialog_ui(delete_original, delete_method)
+            self.init_dialog_ui(self.delete_original, self.delete_method)
         else:
-            self.init_instant_ui(delete_original, delete_method)
+            self.init_instant_ui(self.delete_original, self.delete_method)
 
     def init_dialog_ui(self, delete_original, delete_method):
         group_files = QGroupBox("Daftar Berkas Terpilih")
         layout_files = QVBoxLayout(group_files)
         self.file_list = QListWidget()
         for f in self.file_paths:
-            self.file_list.addItem(os.path.normpath(f))
+            self.file_list.addItem(f)
         layout_files.addWidget(self.file_list)
 
         btn_files_layout = QHBoxLayout()
@@ -103,9 +109,11 @@ class MiniWindow(QWidget):
         grid.addWidget(self.chk_subfolder, 0, 0)
 
         self.chk_delete = QCheckBox("Hapus arsip setelah selesai")
-        self.chk_delete.setChecked(delete_original)
+        self.chk_delete.setChecked(self.delete_original)
         self.combo_del_method = QComboBox()
         self.combo_del_method.addItems(["Ke Recycle Bin", "Permanen"])
+        if delete_method in ["Ke Recycle Bin", "Permanen"]:
+            self.combo_del_method.setCurrentText(delete_method)
         self.combo_del_method.setEnabled(self.chk_delete.isChecked())
         self.chk_delete.toggled.connect(self.combo_del_method.setEnabled)
         grid.addWidget(self.chk_delete, 1, 0)
@@ -151,10 +159,63 @@ class MiniWindow(QWidget):
             "delete_original": delete_original,
             "delete_method": delete_method,
             "password": "",
-            "conflict_policy": "Ubah Nama",  # Auto rename file jika context menu CLI
+            "conflict_policy": "Ubah Nama",
             "mode": "instant",
         }
         self.run_worker(self.file_paths, self.dest_folder, options)
+
+    def add_files(self, files):
+        """
+        Dipanggil secara real-time oleh Dispatcher (IPC) saat pengguna menyeleksi
+        file tambahan dari Windows Explorer ketika jendela sudah terbuka.
+        """
+        if self.mode == "dialog" and hasattr(self, "file_list"):
+            existing = {
+                os.path.normcase(self.file_list.item(i).text())
+                for i in range(self.file_list.count())
+            }
+            self.file_list.setUpdatesEnabled(False)
+            try:
+                for f in files:
+                    f_norm = os.path.normpath(f)
+                    f_key = os.path.normcase(f_norm)
+                    if (
+                        f_key not in existing
+                        and os.path.isfile(f_norm)
+                        and ArchiveExtractor.is_supported(f_norm)
+                    ):
+                        self.file_list.addItem(f_norm)
+                        self.file_paths.append(f_norm)
+                        existing.add(f_key)
+            finally:
+                self.file_list.setUpdatesEnabled(True)
+        elif self.mode == "instant":
+            existing = {os.path.normcase(p) for p in self.file_paths}
+            new_valid = []
+            for f in files:
+                f_norm = os.path.normpath(f)
+                f_key = os.path.normcase(f_norm)
+                if (
+                    f_key not in existing
+                    and os.path.isfile(f_norm)
+                    and ArchiveExtractor.is_supported(f_norm)
+                ):
+                    self.file_paths.append(f_norm)
+                    existing.add(f_key)
+                    new_valid.append(f_norm)
+            if new_valid:
+                if self.worker and self.worker.isRunning():
+                    self.worker.enqueue_files(new_valid)
+                else:
+                    options = {
+                        "create_folder": False,
+                        "delete_original": self.delete_original,
+                        "delete_method": self.delete_method,
+                        "password": "",
+                        "conflict_policy": "Ubah Nama",
+                        "mode": "instant",
+                    }
+                    self.run_worker(new_valid, self.dest_folder, options)
 
     def add_file(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -163,17 +224,18 @@ class MiniWindow(QWidget):
             "",
             "Archive Files (*.zip *.rar *.7z *.tar *.gz *.bz2 *.xz *.tgz)",
         )
-        for f in files:
-            f_norm = os.path.normpath(f)
-            if f_norm not in [
-                self.file_list.item(i).text() for i in range(self.file_list.count())
-            ]:
-                self.file_list.addItem(f_norm)
+        self.add_files(files)
 
     def remove_file(self):
         current_item = self.file_list.currentItem()
         if current_item:
+            removed_text = current_item.text()
             self.file_list.takeItem(self.file_list.row(current_item))
+            self.file_paths = [
+                p
+                for p in self.file_paths
+                if os.path.normcase(p) != os.path.normcase(removed_text)
+            ]
 
     def browse_folder(self):
         folder = QFileDialog.getExistingDirectory(
@@ -201,6 +263,8 @@ class MiniWindow(QWidget):
             "mode": "dialog",
         }
         self.btn_extract.setEnabled(False)
+        self.btn_add_file.setEnabled(False)
+        self.btn_remove_file.setEnabled(False)
         self.run_worker(current_files, dest, options)
 
     def run_worker(self, files, dest, options):
@@ -226,14 +290,17 @@ class MiniWindow(QWidget):
             self.lbl_status.setText("Selesai!")
             self.progress_bar.setValue(100)
 
-            # SARAN: Jika berjalan di mode "instant" (Ekstrak di sini),
-            # langsung tutup aplikasinya setelah 500ms agar bersih.
             if self.mode == "instant":
-                from PyQt6.QtCore import QTimer
-
                 QTimer.singleShot(500, self.close)
         else:
             self.lbl_status.setText(f"Gagal: {msg}")
-            # Biarkan jendela terbuka agar pengguna bisa membaca pesan error
             if self.mode == "dialog":
                 self.btn_extract.setEnabled(True)
+                self.btn_add_file.setEnabled(True)
+                self.btn_remove_file.setEnabled(True)
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(3000)
+        event.accept()
